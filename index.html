@@ -1,0 +1,911 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#020505">
+<title>Bioluminescent Garden</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;}
+  html,body{
+    width:100%;height:100%;
+    background:#020505;
+    overflow:hidden;
+    touch-action:none;
+    -webkit-tap-highlight-color:transparent;
+  }
+  #scene{
+    display:block;
+    width:100vw;height:100vh;
+    background:#020505;
+  }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<script>
+(function () {
+  'use strict';
+
+  /* ============================================================
+     CANVAS / VIEWPORT
+     ============================================================ */
+  const canvas = document.getElementById('scene');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  const SCENE_W = 1000;
+  const SCENE_H = 1100;
+  const GROUND_Y = 1030;
+
+  let DPR = 1, W = 0, H = 0, scale = 1, offX = 0, offY = 0;
+  let bgGrad = null;
+
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  /* ============================================================
+     UTILITIES
+     ============================================================ */
+  function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+  function easeOutCubic(x) { return 1 - Math.pow(1 - x, 3); }
+  function easeInOutCubic(x) {
+    return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+  }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+
+  function makeRng(seed) {
+    let s = (seed >>> 0) || 1;
+    return function () {
+      s ^= s << 13; s >>>= 0;
+      s ^= s >> 17;
+      s ^= s << 5;  s >>>= 0;
+      return s / 4294967296;
+    };
+  }
+
+  /* ============================================================
+     BÉZIER HELPERS
+     ============================================================ */
+  function bezierPoint(p0, p1, p2, p3, t) {
+    const mt = 1 - t;
+    const a = mt * mt * mt, b = 3 * mt * mt * t, c = 3 * mt * t * t, d = t * t * t;
+    return {
+      x: a * p0.x + b * p1.x + c * p2.x + d * p3.x,
+      y: a * p0.y + b * p1.y + c * p2.y + d * p3.y
+    };
+  }
+  function bezierTangent(p0, p1, p2, p3, t) {
+    const mt = 1 - t;
+    const a = 3 * mt * mt, b = 6 * mt * t, c = 3 * t * t;
+    return {
+      x: a * (p1.x - p0.x) + b * (p2.x - p1.x) + c * (p3.x - p2.x),
+      y: a * (p1.y - p0.y) + b * (p2.y - p1.y) + c * (p3.y - p2.y)
+    };
+  }
+
+  /* ============================================================
+     PETAL DRAWING  (organic, gradient, luminous)
+     ============================================================ */
+  function drawPetal(g, len, wid) {
+    g.beginPath();
+    g.moveTo(0, 0);
+    g.bezierCurveTo(wid * 1.15, -len * 0.18, wid * 0.96, -len * 0.80, 0, -len);
+    g.bezierCurveTo(-wid * 0.96, -len * 0.80, -wid * 1.15, -len * 0.18, 0, 0);
+    g.closePath();
+
+    const grad = g.createLinearGradient(0, 0, 0, -len);
+    grad.addColorStop(0.00, 'rgba(255,255,255,1.00)');
+    grad.addColorStop(0.16, 'rgba(248,255,254,0.99)');
+    grad.addColorStop(0.46, 'rgba(220,254,247,0.95)');
+    grad.addColorStop(0.74, 'rgba(172,249,233,0.78)');
+    grad.addColorStop(0.90, 'rgba(134,243,223,0.46)');
+    grad.addColorStop(1.00, 'rgba(112,239,219,0.14)');
+    g.fillStyle = grad;
+    g.fill();
+
+    g.strokeStyle = 'rgba(200,255,250,0.26)';
+    g.lineWidth = Math.max(0.45, len * 0.0055);
+    g.stroke();
+  }
+
+  /* ============================================================
+     FLOWER HEAD BUILDER  (pre-rendered into 3 animated groups)
+     ============================================================ */
+  function buildFlowerHead(r, layerCfgs, seed) {
+    const rng = makeRng(seed);
+
+    // --- generate deterministic petal data for every layer ---
+    const layers = layerCfgs.map(function (cfg) {
+      const petals = [];
+      for (let i = 0; i < cfg.count; i++) {
+        petals.push({
+          a: (i / cfg.count) * Math.PI * 2 + (rng() - 0.5) * cfg.jitter,
+          len: r * cfg.lenMul * (0.88 + rng() * 0.24),
+          wid: r * cfg.widMul * (0.85 + rng() * 0.30)
+        });
+      }
+      return petals;
+    });
+
+    const groups = [[0, 1], [2, 3], [4, 5]];
+    const out = [];
+
+    for (let gi = 0; gi < groups.length; gi++) {
+      const layerIdxs = groups[gi];
+
+      // longest petal in this group determines canvas size
+      let maxLen = 0;
+      for (let k = 0; k < layerIdxs.length; k++) {
+        const arr = layers[layerIdxs[k]];
+        for (let p = 0; p < arr.length; p++) {
+          if (arr[p].len > maxLen) maxLen = arr[p].len;
+        }
+      }
+
+      const pad = (gi === 0) ? r * 0.95 : r * 0.30;
+      const size = Math.max(8, Math.ceil((maxLen + pad) * 2));
+
+      const c = document.createElement('canvas');
+      c.width = size;
+      c.height = size;
+      const g = c.getContext('2d');
+      const cx = size / 2, cy = size / 2;
+
+      // --- soft outer aura only in the outermost group ---
+      if (gi === 0) {
+        const auraR = size / 2;
+        const ag = g.createRadialGradient(cx, cy, r * 0.08, cx, cy, auraR);
+        ag.addColorStop(0.00, 'rgba(165,255,245,0.42)');
+        ag.addColorStop(0.28, 'rgba(115,248,228,0.19)');
+        ag.addColorStop(0.58, 'rgba(78,214,198,0.06)');
+        ag.addColorStop(0.82, 'rgba(60,190,180,0.015)');
+        ag.addColorStop(1.00, 'rgba(60,190,180,0)');
+        g.fillStyle = ag;
+        g.fillRect(0, 0, size, size);
+      }
+
+      g.translate(cx, cy);
+
+      for (let k = 0; k < layerIdxs.length; k++) {
+        const arr = layers[layerIdxs[k]];
+        for (let p = 0; p < arr.length; p++) {
+          const pt = arr[p];
+          g.save();
+          g.rotate(pt.a);
+          drawPetal(g, pt.len, pt.wid);
+          g.restore();
+        }
+      }
+
+      // --- bright luminous core in the innermost group ---
+      if (gi === groups.length - 1) {
+        const cr = r * 0.19;
+        const cg = g.createRadialGradient(0, 0, 0, 0, 0, cr);
+        cg.addColorStop(0.00, 'rgba(255,255,255,1)');
+        cg.addColorStop(0.30, 'rgba(240,255,252,0.92)');
+        cg.addColorStop(0.62, 'rgba(198,254,244,0.55)');
+        cg.addColorStop(1.00, 'rgba(160,250,236,0)');
+        g.fillStyle = cg;
+        g.beginPath();
+        g.arc(0, 0, cr, 0, Math.PI * 2);
+        g.fill();
+
+        // tiny core stamens
+        const srng = makeRng(seed + 91);
+        for (let s = 0; s < 26; s++) {
+          const ang = srng() * Math.PI * 2;
+          const rad = r * (0.03 + srng() * 0.11);
+          const dotR = r * (0.006 + srng() * 0.010);
+          g.beginPath();
+          g.arc(Math.cos(ang) * rad, Math.sin(ang) * rad, dotR, 0, Math.PI * 2);
+          g.fillStyle = 'rgba(255,255,255,' + (0.25 + srng() * 0.45) + ')';
+          g.fill();
+        }
+      }
+
+      out.push(c);
+    }
+
+    return out;
+  }
+
+  /* ============================================================
+     FLOWER DEFINITIONS
+     ============================================================ */
+  const FLOWER_DEFS = [
+    /* ---- CENTER : the star ---- */
+    {
+      hx: 500, hy: 292, r: 122,
+      bx: 500, by: GROUND_Y,
+      b1: 8, b2: -6,
+      amp: 7.0, spd: 0.46, ph: 0.0,
+      delay: 0.00,
+      seed: 1337,
+      layers: [
+        { count: 48, lenMul: 1.00, widMul: 0.098, jitter: 0.09 },
+        { count: 42, lenMul: 0.86, widMul: 0.106, jitter: 0.11 },
+        { count: 34, lenMul: 0.70, widMul: 0.114, jitter: 0.13 },
+        { count: 26, lenMul: 0.53, widMul: 0.122, jitter: 0.15 },
+        { count: 18, lenMul: 0.36, widMul: 0.130, jitter: 0.18 },
+        { count: 12, lenMul: 0.22, widMul: 0.136, jitter: 0.22 }
+      ],
+      leaves: [
+        { t: 0.27, side: -1, size: 54, tilt: 0.52 },
+        { t: 0.43, side:  1, size: 60, tilt: 0.46 },
+        { t: 0.57, side: -1, size: 47, tilt: 0.60 },
+        { t: 0.69, side:  1, size: 40, tilt: 0.52 },
+        { t: 0.80, side: -1, size: 30, tilt: 0.68 }
+      ]
+    },
+
+    /* ---- UPPER LEFT : medium ---- */
+    {
+      hx: 262, hy: 452, r: 90,
+      bx: 462, by: GROUND_Y,
+      b1: 26, b2: -18,
+      amp: 8.5, spd: 0.53, ph: 1.9,
+      delay: 0.16,
+      seed: 4211,
+      layers: [
+        { count: 42, lenMul: 1.00, widMul: 0.104, jitter: 0.10 },
+        { count: 36, lenMul: 0.85, widMul: 0.112, jitter: 0.12 },
+        { count: 29, lenMul: 0.68, widMul: 0.120, jitter: 0.14 },
+        { count: 22, lenMul: 0.51, widMul: 0.128, jitter: 0.16 },
+        { count: 15, lenMul: 0.34, widMul: 0.134, jitter: 0.20 },
+        { count: 10, lenMul: 0.21, widMul: 0.138, jitter: 0.24 }
+      ],
+      leaves: [
+        { t: 0.24, side:  1, size: 44, tilt: 0.50 },
+        { t: 0.38, side: -1, size: 50, tilt: 0.44 },
+        { t: 0.53, side:  1, size: 42, tilt: 0.58 },
+        { t: 0.66, side: -1, size: 34, tilt: 0.55 },
+        { t: 0.79, side:  1, size: 26, tilt: 0.66 }
+      ]
+    },
+
+    /* ---- UPPER RIGHT : small ---- */
+    {
+      hx: 796, hy: 420, r: 66,
+      bx: 540, by: GROUND_Y,
+      b1: -22, b2: 16,
+      amp: 9.0, spd: 0.61, ph: 3.4,
+      delay: 0.30,
+      seed: 8803,
+      layers: [
+        { count: 36, lenMul: 1.00, widMul: 0.108, jitter: 0.11 },
+        { count: 30, lenMul: 0.84, widMul: 0.116, jitter: 0.13 },
+        { count: 24, lenMul: 0.67, widMul: 0.124, jitter: 0.15 },
+        { count: 18, lenMul: 0.50, widMul: 0.132, jitter: 0.18 },
+        { count: 12, lenMul: 0.33, widMul: 0.138, jitter: 0.22 },
+        { count: 8,  lenMul: 0.20, widMul: 0.142, jitter: 0.26 }
+      ],
+      leaves: [
+        { t: 0.28, side: -1, size: 34, tilt: 0.52 },
+        { t: 0.44, side:  1, size: 38, tilt: 0.46 },
+        { t: 0.60, side: -1, size: 30, tilt: 0.60 },
+        { t: 0.74, side:  1, size: 23, tilt: 0.56 }
+      ]
+    },
+
+    /* ---- LOWER LEFT : small ---- */
+    {
+      hx: 104, hy: 690, r: 46,
+      bx: 438, by: GROUND_Y,
+      b1: 44, b2: -30,
+      amp: 10.0, spd: 0.42, ph: 5.1,
+      delay: 0.44,
+      seed: 2207,
+      layers: [
+        { count: 28, lenMul: 1.00, widMul: 0.116, jitter: 0.12 },
+        { count: 23, lenMul: 0.83, widMul: 0.124, jitter: 0.14 },
+        { count: 18, lenMul: 0.66, widMul: 0.132, jitter: 0.17 },
+        { count: 13, lenMul: 0.49, widMul: 0.140, jitter: 0.20 },
+        { count: 9,  lenMul: 0.32, widMul: 0.146, jitter: 0.24 },
+        { count: 6,  lenMul: 0.19, widMul: 0.150, jitter: 0.28 }
+      ],
+      leaves: [
+        { t: 0.30, side:  1, size: 27, tilt: 0.50 },
+        { t: 0.48, side: -1, size: 31, tilt: 0.44 },
+        { t: 0.66, side:  1, size: 24, tilt: 0.58 },
+        { t: 0.80, side: -1, size: 18, tilt: 0.64 }
+      ]
+    },
+
+    /* ---- LOWER RIGHT : small ---- */
+    {
+      hx: 900, hy: 700, r: 44,
+      bx: 562, by: GROUND_Y,
+      b1: -46, b2: 32,
+      amp: 10.5, spd: 0.47, ph: 2.6,
+      delay: 0.54,
+      seed: 6619,
+      layers: [
+        { count: 27, lenMul: 1.00, widMul: 0.118, jitter: 0.12 },
+        { count: 22, lenMul: 0.83, widMul: 0.126, jitter: 0.14 },
+        { count: 17, lenMul: 0.66, widMul: 0.134, jitter: 0.17 },
+        { count: 12, lenMul: 0.49, widMul: 0.142, jitter: 0.20 },
+        { count: 8,  lenMul: 0.32, widMul: 0.148, jitter: 0.24 },
+        { count: 5,  lenMul: 0.19, widMul: 0.152, jitter: 0.28 }
+      ],
+      leaves: [
+        { t: 0.32, side: -1, size: 26, tilt: 0.52 },
+        { t: 0.50, side:  1, size: 30, tilt: 0.46 },
+        { t: 0.68, side: -1, size: 22, tilt: 0.60 },
+        { t: 0.82, side:  1, size: 16, tilt: 0.66 }
+      ]
+    }
+  ];
+
+  /* ---- build flower objects ---- */
+  const flowers = FLOWER_DEFS.map(function (def) {
+    return {
+      hx: def.hx, hy: def.hy, r: def.r,
+      bx: def.bx, by: def.by,
+      b1: def.b1, b2: def.b2,
+      amp: def.amp, spd: def.spd, ph: def.ph,
+      delay: def.delay,
+      heads: buildFlowerHead(def.r, def.layers, def.seed),
+      leaves: def.leaves.map(function (lf) {
+        return {
+          t: lf.t, side: lf.side, size: lf.size, tilt: lf.tilt,
+          grad: null,
+          phase: Math.random() * Math.PI * 2
+        };
+      })
+    };
+  });
+
+  /* ============================================================
+     GRASS
+     ============================================================ */
+  const grassBlades = (function () {
+    const rng = makeRng(97531);
+    const arr = [];
+    const COUNT = 96;
+
+    for (let i = 0; i < COUNT; i++) {
+      const x = 232 + rng() * 536;
+      const h = 18 + rng() * 76;
+      const lean = (rng() - 0.5) * 1.5;
+      const centerDist = Math.abs(x - 500) / 268;
+      arr.push({
+        x: x,
+        h: h,
+        lean: lean,
+        w: 1.1 + rng() * 1.7,
+        bright: rng(),
+        delay: centerDist * 0.55 + rng() * 0.35,
+        phase: rng() * Math.PI * 2,
+        speed: 0.7 + rng() * 0.9,
+        grad: null
+      });
+    }
+    return arr;
+  })();
+
+  function buildGrassGradients() {
+    for (let i = 0; i < grassBlades.length; i++) {
+      const b = grassBlades[i];
+      const g = ctx.createLinearGradient(b.x, GROUND_Y, b.x, GROUND_Y - b.h);
+      g.addColorStop(0.00, 'rgba(9,52,42,0.20)');
+      g.addColorStop(0.35, 'rgba(20,102,82,0.55)');
+      g.addColorStop(0.72, 'rgba(52,190,164,0.72)');
+      g.addColorStop(1.00, 'rgba(140,255,238,0.85)');
+      b.grad = g;
+    }
+  }
+
+  /* ============================================================
+     PARTICLES
+     ============================================================ */
+  const glowSprite = (function () {
+    const s = 64;
+    const c = document.createElement('canvas');
+    c.width = c.height = s;
+    const g = c.getContext('2d');
+    const gr = g.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2);
+    gr.addColorStop(0.00, 'rgba(235,255,252,1.00)');
+    gr.addColorStop(0.20, 'rgba(160,255,240,0.78)');
+    gr.addColorStop(0.52, 'rgba(84,228,206,0.20)');
+    gr.addColorStop(0.80, 'rgba(60,200,186,0.05)');
+    gr.addColorStop(1.00, 'rgba(60,200,186,0)');
+    g.fillStyle = gr;
+    g.fillRect(0, 0, s, s);
+    return c;
+  })();
+
+  const particles = (function () {
+    const rng = makeRng(31415);
+    const arr = [];
+    const COUNT = 64;
+    for (let i = 0; i < COUNT; i++) {
+      arr.push({
+        x: 80 + rng() * 840,
+        y: 180 + rng() * 800,
+        size: 1.6 + rng() * 9,
+        vy: -(5 + rng() * 16),
+        drift: (rng() - 0.5) * 13,
+        phase: rng() * Math.PI * 2,
+        speed: 0.45 + rng() * 1.1,
+        alpha: 0.16 + rng() * 0.52,
+        front: rng() > 0.5
+      });
+    }
+    return arr;
+  })();
+
+  /* ============================================================
+     TIMELINE CONSTANTS
+     ============================================================ */
+  const GRASS_START = 0.35;
+  const STEM_START  = 0.95;
+  const STEM_DUR    = 2.05;
+  const BLOOM_START = 2.35;
+  const BLOOM_DUR   = 2.25;
+
+  /* ============================================================
+     RESIZE
+     ============================================================ */
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+
+    canvas.width  = Math.max(1, Math.floor(W * DPR));
+    canvas.height = Math.max(1, Math.floor(H * DPR));
+    canvas.style.width  = W + 'px';
+    canvas.style.height = H + 'px';
+
+    const s = Math.min(W / SCENE_W, H / SCENE_H);
+    scale = s;
+    offX = (W - SCENE_W * s) / 2;
+    offY = (H - SCENE_H * s) / 2;
+
+    bgGrad = ctx.createRadialGradient(
+      W * 0.5, H * 0.44, 0,
+      W * 0.5, H * 0.44, Math.max(W, H) * 0.78
+    );
+    bgGrad.addColorStop(0.00, '#051614');
+    bgGrad.addColorStop(0.35, '#030c0b');
+    bgGrad.addColorStop(0.70, '#020706');
+    bgGrad.addColorStop(1.00, '#010303');
+
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    buildGrassGradients();
+  }
+
+  /* ============================================================
+     GEOMETRY OF A STEM AT TIME t
+     ============================================================ */
+  const geomCache = [];
+
+  function computeGeom(f, t, idx) {
+    const ampMul = reducedMotion ? 0.22 : 1;
+    const amp = f.amp * ampMul;
+
+    const swayX = Math.sin(t * f.spd + f.ph) * amp
+                + Math.sin(t * f.spd * 0.43 + f.ph * 2.1) * amp * 0.42
+                + Math.sin(t * f.spd * 1.71 + f.ph * 0.7) * amp * 0.13;
+
+    const swayY = Math.cos(t * f.spd * 0.77 + f.ph * 1.3) * amp * 0.16;
+
+    const p0 = { x: f.bx, y: f.by };
+    const p3 = { x: f.hx + swayX, y: f.hy + swayY };
+
+    const dx = p3.x - p0.x;
+    const dy = p3.y - p0.y;
+    const L = Math.hypot(dx, dy) || 1;
+    const nx = -dy / L;
+    const ny =  dx / L;
+
+    const bendWobble = Math.sin(t * 0.7 + f.ph) * 3.2;
+
+    const p1 = {
+      x: p0.x + dx * 0.34 + nx * (f.b1 + bendWobble),
+      y: p0.y + dy * 0.34 + ny * (f.b1 + bendWobble)
+    };
+    const p2 = {
+      x: p0.x + dx * 0.68 + nx * (f.b2 - bendWobble * 0.6),
+      y: p0.y + dy * 0.68 + ny * (f.b2 - bendWobble * 0.6)
+    };
+
+    const g = geomCache[idx] || (geomCache[idx] = {});
+    g.p0 = p0; g.p1 = p1; g.p2 = p2; g.p3 = p3;
+    g.headX = p3.x;
+    g.headY = p3.y;
+    return g;
+  }
+
+  /* ============================================================
+     LEAF DRAWING
+     ============================================================ */
+  function drawLeaf(leaf, x, y, angle, alpha) {
+    const size = leaf.size;
+
+    if (!leaf.grad) {
+      const g = ctx.createLinearGradient(0, 0, size, 0);
+      g.addColorStop(0.00, 'rgba(7,54,44,0.94)');
+      g.addColorStop(0.38, 'rgba(20,116,94,0.92)');
+      g.addColorStop(0.74, 'rgba(58,206,178,0.80)');
+      g.addColorStop(0.93, 'rgba(126,252,232,0.66)');
+      g.addColorStop(1.00, 'rgba(170,255,245,0.42)');
+      leaf.grad = g;
+    }
+
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(angle);
+    ctx.globalAlpha = alpha;
+
+    /* --- leaf body --- */
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.bezierCurveTo(size * 0.30, -size * 0.30, size * 0.72, -size * 0.26, size, 0);
+    ctx.bezierCurveTo(size * 0.72,  size * 0.26, size * 0.30,  size * 0.30, 0, 0);
+    ctx.closePath();
+
+    ctx.fillStyle = leaf.grad;
+    ctx.fill();
+
+    /* --- rim light --- */
+    ctx.strokeStyle = 'rgba(158,255,242,0.32)';
+    ctx.lineWidth = 0.9;
+    ctx.stroke();
+
+    /* --- midrib --- */
+    ctx.beginPath();
+    ctx.moveTo(size * 0.04, 0);
+    ctx.quadraticCurveTo(size * 0.5, -size * 0.035, size * 0.94, 0);
+    ctx.strokeStyle = 'rgba(196,255,248,0.55)';
+    ctx.lineWidth = 0.9;
+    ctx.stroke();
+
+    /* --- side veins --- */
+    ctx.strokeStyle = 'rgba(148,252,238,0.24)';
+    ctx.lineWidth = 0.6;
+    for (let i = 1; i <= 3; i++) {
+      const px = size * (0.18 + i * 0.19);
+      const sp = size * 0.17 * (1 - i * 0.19);
+      ctx.beginPath();
+      ctx.moveTo(px, 0);
+      ctx.quadraticCurveTo(px + sp * 0.55, -sp * 0.55, px + sp, -sp);
+      ctx.moveTo(px, 0);
+      ctx.quadraticCurveTo(px + sp * 0.55,  sp * 0.55, px + sp,  sp);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  /* ============================================================
+     STEM + LEAVES RENDER
+     ============================================================ */
+  const STEM_SAMPLES = 46;
+
+  function drawStem(f, t, idx) {
+    const grow = clamp01((t - STEM_START - f.delay) / STEM_DUR);
+    if (grow <= 0) return;
+
+    const ge = computeGeom(f, t, idx);
+    const prog = easeOutCubic(grow);
+
+    const maxI = Math.max(2, Math.floor(STEM_SAMPLES * prog));
+    const pts = [];
+    for (let i = 0; i <= maxI; i++) {
+      pts.push(bezierPoint(ge.p0, ge.p1, ge.p2, ge.p3, i / STEM_SAMPLES));
+    }
+
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+
+    /* --- outer glow --- */
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.strokeStyle = 'rgba(48,205,182,0.045)';
+    ctx.lineWidth = 19;
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(84,232,208,0.085)';
+    ctx.lineWidth = 10;
+    ctx.stroke();
+    ctx.globalCompositeOperation = 'source-over';
+
+    /* --- dark green core --- */
+    ctx.strokeStyle = 'rgba(26,104,84,0.88)';
+    ctx.lineWidth = 3.6;
+    ctx.stroke();
+
+    /* --- luminous filament --- */
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.strokeStyle = 'rgba(122,250,226,0.42)';
+    ctx.lineWidth = 2.1;
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(222,255,250,0.48)';
+    ctx.lineWidth = 0.9;
+    ctx.stroke();
+    ctx.globalCompositeOperation = 'source-over';
+
+    /* --- leaves --- */
+    for (let li = 0; li < f.leaves.length; li++) {
+      const leaf = f.leaves[li];
+      if (prog < leaf.t) continue;
+
+      const la = clamp01((prog - leaf.t) / 0.12);
+      if (la <= 0) continue;
+
+      const pos = bezierPoint(ge.p0, ge.p1, ge.p2, ge.p3, leaf.t);
+      const tan = bezierTangent(ge.p0, ge.p1, ge.p2, ge.p3, leaf.t);
+      const tAng = Math.atan2(tan.y, tan.x);
+      const dev = tAng + Math.PI / 2;
+
+      const flutter = Math.sin(t * 1.25 + leaf.phase) * 0.055
+                    + Math.sin(t * 2.1 + leaf.phase * 1.7) * 0.022;
+
+      const baseAng = (leaf.side > 0) ? -leaf.tilt : (Math.PI + leaf.tilt);
+      const ang = baseAng + dev * 0.55 + flutter;
+
+      drawLeaf(leaf, pos.x, pos.y, ang, la);
+    }
+  }
+
+  /* ============================================================
+     GRASS RENDER
+     ============================================================ */
+  function drawGrass(t) {
+    ctx.globalCompositeOperation = 'source-over';
+
+    for (let i = 0; i < grassBlades.length; i++) {
+      const b = grassBlades[i];
+
+      const gp = clamp01((t - GRASS_START - b.delay) / 1.55);
+      if (gp <= 0) continue;
+
+      const e = easeOutCubic(gp);
+      const h = b.h * e;
+
+      const wind = Math.sin(t * b.speed + b.phase) * 5.5
+                 + Math.sin(t * b.speed * 2.3 + b.phase * 1.6) * 2.2;
+
+      const tipX = b.x + b.lean * h * 0.62 + wind * (h / 60);
+      const tipY = GROUND_Y - h;
+      const ctrlX = b.x + b.lean * h * 0.16 + wind * 0.45;
+      const ctrlY = GROUND_Y - h * 0.62;
+
+      ctx.beginPath();
+      ctx.moveTo(b.x, GROUND_Y);
+      ctx.quadraticCurveTo(ctrlX, ctrlY, tipX, tipY);
+
+      ctx.strokeStyle = b.grad;
+      ctx.lineWidth = b.w;
+      ctx.globalAlpha = 0.35 + e * 0.65;
+      ctx.stroke();
+
+      /* bright tip for some blades */
+      if (b.bright > 0.62) {
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.beginPath();
+        ctx.moveTo(lerp(b.x, tipX, 0.55), lerp(GROUND_Y, tipY, 0.55));
+        ctx.quadraticCurveTo(
+          lerp(ctrlX, tipX, 0.7), lerp(ctrlY, tipY, 0.7),
+          tipX, tipY
+        );
+        ctx.strokeStyle = 'rgba(160,255,240,' + (0.16 + b.bright * 0.26) + ')';
+        ctx.lineWidth = b.w * 0.75;
+        ctx.stroke();
+        ctx.globalCompositeOperation = 'source-over';
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  /* ============================================================
+     GROUND AMBIENT GLOW
+     ============================================================ */
+  function drawGroundGlow(t) {
+    const pulse = 0.78 + 0.22 * Math.sin(t * 0.62);
+
+    ctx.save();
+    ctx.translate(500, GROUND_Y - 26);
+    ctx.scale(2.55, 0.62);
+
+    const g = ctx.createRadialGradient(0, 0, 0, 0, 0, 235);
+    g.addColorStop(0.00, 'rgba(72,236,206,' + (0.155 * pulse) + ')');
+    g.addColorStop(0.32, 'rgba(46,196,172,' + (0.075 * pulse) + ')');
+    g.addColorStop(0.66, 'rgba(28,140,126,' + (0.026 * pulse) + ')');
+    g.addColorStop(1.00, 'rgba(20,110,100,0)');
+
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(0, 0, 235, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  /* ============================================================
+     FLOWER HEAD RENDER
+     ============================================================ */
+  function drawHead(f, t) {
+    const bloom = clamp01((t - BLOOM_START - f.delay) / BLOOM_DUR);
+    if (bloom <= 0) return;
+
+    const ge = geomCache[flowers.indexOf(f)];
+    if (!ge) return;
+
+    const hx = ge.headX;
+    const hy = ge.headY;
+
+    const pulse = 0.80 + 0.20 * Math.sin(t * 0.88 + f.ph * 2.3);
+
+    ctx.save();
+    ctx.translate(hx, hy);
+
+    /* ---- soft luminous halo behind the head ---- */
+    const gR = f.r * 3.4;
+    const halo = ctx.createRadialGradient(0, 0, 0, 0, 0, gR);
+    halo.addColorStop(0.00, 'rgba(150,255,244,' + (0.185 * pulse * bloom) + ')');
+    halo.addColorStop(0.24, 'rgba(96,240,222,' + (0.092 * pulse * bloom) + ')');
+    halo.addColorStop(0.55, 'rgba(60,204,192,' + (0.030 * pulse * bloom) + ')');
+    halo.addColorStop(1.00, 'rgba(40,170,165,0)');
+
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(0, 0, gR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalCompositeOperation = 'source-over';
+
+    /* ---- petal groups ---- */
+    const groupsCount = f.heads.length;
+
+    for (let gi = 0; gi < groupsCount; gi++) {
+      const order = groupsCount - 1 - gi;
+      const gp = clamp01((bloom - order * 0.125) / 0.70);
+      if (gp <= 0) continue;
+
+      const e = easeOutCubic(gp);
+
+      const rot = Math.sin(t * f.spd * 1.35 + f.ph + gi * 1.15) * (0.020 + gi * 0.013)
+                + (1 - e) * 0.52 * ((gi % 2) ? -1 : 1);
+
+      const breath = 1 + 0.018 * Math.sin(t * 0.75 + f.ph + gi * 0.6);
+      const sc = (0.18 + 0.82 * e) * breath;
+
+      const img = f.heads[gi];
+
+      ctx.save();
+      ctx.rotate(rot);
+      ctx.scale(sc, sc);
+      ctx.globalAlpha = clamp01(gp * 2.4);
+      ctx.drawImage(img, -img.width / 2, -img.height / 2);
+      ctx.restore();
+    }
+
+    ctx.globalAlpha = 1;
+    ctx.restore();
+  }
+
+  /* ============================================================
+     PARTICLES RENDER
+     ============================================================ */
+  function drawParticles(t, front) {
+    ctx.globalCompositeOperation = 'lighter';
+
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i];
+      if (p.front !== front) continue;
+
+      const span = 900;
+      let y = p.y + p.vy * t * 0.6;
+      y = 150 + ((y - 150) % span + span) % span;
+
+      const x = p.x + Math.sin(t * p.speed + p.phase) * p.drift * 3.2;
+
+      const twinkle = 0.45 + 0.55 * Math.sin(t * p.speed * 1.9 + p.phase * 2.4);
+      const a = p.alpha * (0.35 + 0.65 * twinkle);
+
+      const s = p.size * (0.85 + 0.3 * twinkle);
+
+      ctx.globalAlpha = a;
+      ctx.drawImage(glowSprite, x - s, y - s, s * 2, s * 2);
+    }
+
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  /* ============================================================
+     MAIN RENDER
+     ============================================================ */
+  function render(t) {
+    /* ---- background (CSS pixel space) ---- */
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, W, H);
+
+    /* ---- switch to scene space ---- */
+    ctx.setTransform(DPR * scale, 0, 0, DPR * scale, DPR * offX, DPR * offY);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    /* 1. ambient ground glow */
+    drawGroundGlow(t);
+
+    /* 2. back particles */
+    drawParticles(t, false);
+
+    /* 3. stems + leaves */
+    for (let i = 0; i < flowers.length; i++) {
+      drawStem(flowers[i], t, i);
+    }
+
+    /* 4. grass (in front of stem bases) */
+    drawGrass(t);
+
+    /* 5. flower heads */
+    for (let i = 0; i < flowers.length; i++) {
+      drawHead(flowers[i], t);
+    }
+
+    /* 6. front particles */
+    drawParticles(t, true);
+
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+  }
+
+  /* ============================================================
+     ANIMATION LOOP
+     ============================================================ */
+  let lastFrame = 0;
+  let clock = reducedMotion ? 12 : 0;
+  let paused = false;
+
+  function loop(now) {
+    requestAnimationFrame(loop);
+
+    if (!lastFrame) lastFrame = now;
+    let dt = (now - lastFrame) / 1000;
+    lastFrame = now;
+
+    if (dt > 0.12) dt = 0.12;
+    if (dt < 0) dt = 0;
+
+    if (!paused) clock += dt;
+
+    render(clock);
+  }
+
+  /* ============================================================
+     EVENTS
+     ============================================================ */
+  let resizeTimer = null;
+  window.addEventListener('resize', function () {
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function () {
+      resize();
+      resizeTimer = null;
+    }, 90);
+  }, { passive: true });
+
+  window.addEventListener('orientationchange', function () {
+    setTimeout(resize, 180);
+  }, { passive: true });
+
+  document.addEventListener('visibilitychange', function () {
+    paused = document.hidden;
+    lastFrame = 0;
+  });
+
+  /* ============================================================
+     BOOT
+     ============================================================ */
+  resize();
+  requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
